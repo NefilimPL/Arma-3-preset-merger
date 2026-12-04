@@ -35,6 +35,7 @@ from PySide6.QtCore import Qt, QThread, Signal, QUrl
 from PySide6.QtGui import QDrag, QDragEnterEvent, QDropEvent, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -537,32 +538,38 @@ class DraggableGeneratedFile(QFrame):
         self.generated_path: Optional[Path] = None
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setMinimumHeight(86)
-        self.setStyleSheet(
-            """
-            QFrame {
-                border: 1px solid #555;
-                border-radius: 8px;
-                background: #181818;
-            }
-            QLabel {
-                border: none;
-            }
-            """
-        )
 
         layout = QVBoxLayout(self)
-        self.title = QLabel("Brak wygenerowanego pliku")
+        self.title = QLabel()
         self.title.setStyleSheet("color: #ddd; font-weight: 600;")
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.subtitle = QLabel("Po kliknięciu „Generuj” pojawi się tutaj plik do przeciągnięcia.")
+        self.subtitle = QLabel()
         self.subtitle.setStyleSheet("color: #aaa;")
         self.subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         layout.addWidget(self.title)
         layout.addWidget(self.subtitle)
+        self.set_generated_path(None)
 
-    def set_generated_path(self, path: Path) -> None:
+    def set_generated_path(self, path: Optional[Path]) -> None:
         self.generated_path = path
+        if path is None:
+            self.title.setText("Brak wygenerowanego pliku")
+            self.subtitle.setText("Po kliknięciu „Generuj” pojawi się tutaj plik do przeciągnięcia.")
+            self.setStyleSheet(
+                """
+                QFrame {
+                    border: 1px solid #555;
+                    border-radius: 8px;
+                    background: #181818;
+                }
+                QLabel {
+                    border: none;
+                }
+                """
+            )
+            return
+
         self.title.setText(path.name)
         self.subtitle.setText("Przeciągnij ten kafelek do folderu, na pulpit albo do Arma 3 Launchera.")
         self.setStyleSheet(
@@ -593,8 +600,8 @@ class DraggableGeneratedFile(QFrame):
         drag.exec(Qt.DropAction.CopyAction)
 
 
-class ModRow(QWidget):
-    def __init__(self, mod: ModEntry) -> None:
+class ModRow(QFrame):
+    def __init__(self, mod: ModEntry, ignored: bool = False) -> None:
         super().__init__()
         self.mod = mod
 
@@ -608,26 +615,42 @@ class ModRow(QWidget):
         self.thumb.setText("MOD")
 
         text_area = QVBoxLayout()
+        self.title = QLabel()
         if mod.is_steam:
-            name = html.escape(mod.display_name)
-            link = html.escape(mod.link, quote=True)
-            title = QLabel(f'<a href="{link}">{name}</a>')
-            title.setOpenExternalLinks(True)
-            title.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+            self.title.setOpenExternalLinks(True)
+            self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         else:
-            title = QLabel(html.escape(mod.display_name))
-            title.setStyleSheet("font-weight: 600; color: #ddd;")
+            self.title.setText(html.escape(mod.display_name))
+            self.title.setStyleSheet("font-weight: 600; color: #ddd;")
 
         source = QLabel(self._source_text())
         source.setStyleSheet("color: #aaa; font-size: 11px;")
         source.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
-        text_area.addWidget(title)
+        text_area.addWidget(self.title)
         text_area.addWidget(source)
         text_area.addStretch(1)
 
         layout.addWidget(self.thumb)
         layout.addLayout(text_area, 1)
+
+        self.ignore_checkbox = QCheckBox("Ignoruj")
+        self.ignore_checkbox.setToolTip("Pomiń ten mod podczas generowania presetu.")
+        self.ignore_checkbox.setChecked(ignored)
+        self.ignore_checkbox.toggled.connect(self.set_ignored_style)
+        layout.addWidget(self.ignore_checkbox)
+        self.set_ignored_style(ignored)
+
+    def set_ignored_style(self, ignored: bool) -> None:
+        self.setStyleSheet(
+            "ModRow { background-color: #6b2528; border-radius: 6px; }"
+            "QCheckBox { color: #fff; }" if ignored else ""
+        )
+        if self.mod.is_steam:
+            name = html.escape(self.mod.display_name)
+            link = html.escape(self.mod.link, quote=True)
+            link_style = ' style="color: #fff;"' if ignored else ""
+            self.title.setText(f'<a href="{link}"{link_style}>{name}</a>')
 
     def _source_text(self) -> str:
         if self.mod.is_steam:
@@ -661,6 +684,7 @@ class MainWindow(QMainWindow):
 
         self.files: list[Path] = []
         self.mods: list[ModEntry] = []
+        self.ignored_mod_keys: set[str] = set()
         self.duplicates = 0
         self.thumb_cache: dict[str, bytes] = {}
         self.mod_rows_by_workshop_id: dict[str, list[ModRow]] = {}
@@ -786,12 +810,11 @@ class MainWindow(QMainWindow):
     def clear_all(self) -> None:
         self.files.clear()
         self.mods.clear()
+        self.ignored_mod_keys.clear()
         self.duplicates = 0
         self.refresh_file_list()
         self.refresh_mod_list()
-        self.generated_file.generated_path = None
-        self.generated_file.title.setText("Brak wygenerowanego pliku")
-        self.generated_file.subtitle.setText("Po kliknięciu „Generuj” pojawi się tutaj plik do przeciągnięcia.")
+        self.generated_file.set_generated_path(None)
         self.status.setText("Wyczyszczono listę.")
 
     def reload_mods(self) -> None:
@@ -801,6 +824,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Błąd wczytywania", f"Nie udało się wczytać presetów:\n\n{exc}")
             return
 
+        self.ignored_mod_keys.intersection_update(mod.key for mod in self.mods)
+        self.generated_file.set_generated_path(None)
         self.refresh_mod_list()
         total_read = sum(per_file_count.values())
         self.status.setText(
@@ -818,7 +843,7 @@ class MainWindow(QMainWindow):
     def refresh_mod_list(self) -> None:
         self.clear_mod_widgets()
         self.mod_rows_by_workshop_id.clear()
-        self.mods_header.setText(f"Mody: {len(self.mods)} unikalne    |    Duplikaty usunięte: {self.duplicates}")
+        self.update_mods_header()
 
         if not self.mods:
             empty = QLabel("Brak modów do pokazania.")
@@ -831,7 +856,11 @@ class MainWindow(QMainWindow):
         pending: dict[str, str] = {}
 
         for mod in self.mods:
-            row = ModRow(mod)
+            key = mod.key
+            row = ModRow(mod, ignored=key in self.ignored_mod_keys)
+            row.ignore_checkbox.toggled.connect(
+                lambda ignored, mod_key=key: self.set_mod_ignored(mod_key, ignored)
+            )
             self.mods_layout.addWidget(row)
 
             wid = mod.workshop_id
@@ -843,6 +872,23 @@ class MainWindow(QMainWindow):
 
         self.mods_layout.addStretch(1)
         self.start_thumbnail_loader(list(pending.items()))
+
+    def update_mods_header(self) -> None:
+        self.mods_header.setText(
+            f"Mody: {len(self.mods)} unikalne    |    Ignorowane: {len(self.ignored_mod_keys)}"
+            f"    |    Duplikaty usunięte: {self.duplicates}"
+        )
+
+    def set_mod_ignored(self, key: str, ignored: bool) -> None:
+        if ignored:
+            self.ignored_mod_keys.add(key)
+        else:
+            self.ignored_mod_keys.discard(key)
+        self.update_mods_header()
+
+        if self.generated_file.generated_path is not None:
+            self.generated_file.set_generated_path(None)
+            self.status.setText("Zmieniono listę modów. Wygeneruj preset ponownie.")
 
     def start_thumbnail_loader(self, items: list[tuple[str, str]]) -> None:
         if not items:
@@ -872,7 +918,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Brak modów", "Najpierw dodaj przynajmniej jeden preset HTML.")
             return
 
-        html_text = build_arma_html(self.mods, title="Arma 3 Mods")
+        included_mods = [mod for mod in self.mods if mod.key not in self.ignored_mod_keys]
+        if not included_mods:
+            QMessageBox.warning(self, "Brak modów do eksportu", "Odznacz „Ignoruj” przy co najmniej jednym modzie.")
+            return
+
+        html_text = build_arma_html(included_mods, title="Arma 3 Mods")
         temp_dir = Path(tempfile.gettempdir()) / "arma3_preset_merger"
         temp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -882,7 +933,7 @@ class MainWindow(QMainWindow):
         self.generated_file.set_generated_path(output_path)
         self.status.setText(
             f"Wygenerowano plik tymczasowy: {output_path} | "
-            f"mody: {len(self.mods)} | usunięte duplikaty: {self.duplicates}"
+            f"mody: {len(included_mods)} | usunięte duplikaty: {self.duplicates}"
         )
 
     def closeEvent(self, event) -> None:
