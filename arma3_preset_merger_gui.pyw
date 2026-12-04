@@ -21,18 +21,35 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import sys
 import tempfile
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Iterable, Optional
+from threading import Lock
+from typing import Callable, Iterable, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal, QUrl
-from PySide6.QtGui import QDrag, QDragEnterEvent, QDropEvent, QMouseEvent, QPixmap
+from PySide6.QtCore import (
+    QByteArray,
+    QBuffer,
+    QEvent,
+    QMimeData,
+    QObject,
+    QSaveFile,
+    QSize,
+    QStandardPaths,
+    QThreadPool,
+    QTimer,
+    Qt,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import QDrag, QDragEnterEvent, QDropEvent, QImage, QImageReader, QMouseEvent, QPixmap
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -40,6 +57,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -50,14 +68,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtCore import QMimeData
-
-
 WORKSHOP_ID_RE = re.compile(r"(?:id=|/sharedfiles/filedetails/\?id=)(\d+)", re.IGNORECASE)
-OG_IMAGE_RE = re.compile(
-    r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-    re.IGNORECASE,
-)
+STEAM_DETAILS_URL = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+WORKSHOP_PAGE_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
+THUMBNAIL_SIZE = 64
+THUMBNAIL_CACHE_BYTES = 64 * 1024 * 1024
+THUMBNAIL_CONCURRENCY = 4
+STEAM_BATCH_SIZE = 50
 
 
 @dataclass(frozen=True)
@@ -346,130 +363,325 @@ a:hover {{
 """
 
 
-class ThumbBatchLoader(QThread):
-    """
-    Pobiera miniaturki sekwencyjnie, a nie 40+ zapytań naraz.
-    To jest stabilniejsze dla Steam i dla słabszych połączeń.
-    """
-    loaded = Signal(str, bytes)
-    failed = Signal(str, str)
+class ThumbnailCache:
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.lock = Lock()
+        self.writes_until_prune = 1
 
-    def __init__(self, items: list[tuple[str, str]]) -> None:
-        super().__init__()
-        self.items = items
+    def read(self, workshop_id: str) -> QImage:
+        path = self.directory / f"{workshop_id}.png"
+        reader = QImageReader(str(path), b"png")
+        size = reader.size()
+        if size.isEmpty() or max(size.width(), size.height()) > THUMBNAIL_SIZE:
+            return QImage()
 
-    def run(self) -> None:
-        for workshop_id, workshop_url in self.items:
-            if self.isInterruptionRequested():
+        image = reader.read()
+        if not image.isNull():
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+        return image
+
+    def write(self, workshop_id: str, image: QImage) -> None:
+        with self.lock:
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+            except OSError:
                 return
 
+            file = QSaveFile(str(self.directory / f"{workshop_id}.png"))
+            if not file.open(QSaveFile.OpenModeFlag.WriteOnly):
+                return
+            if not image.save(file, "PNG"):
+                file.cancelWriting()
+                return
+            if not file.commit():
+                return
+
+            self.writes_until_prune -= 1
+            if self.writes_until_prune == 0:
+                self.prune()
+                self.writes_until_prune = 32
+
+    def prune(self) -> None:
+        entries: list[tuple[int, int, Path]] = []
+        try:
+            for path in self.directory.glob("*.png"):
+                try:
+                    stat = path.stat()
+                    entries.append((stat.st_mtime_ns, stat.st_size, path))
+                except OSError:
+                    continue
+        except OSError:
+            return
+
+        total_bytes = sum(size for _, size, _ in entries)
+        for _, size, path in sorted(entries):
+            if total_bytes <= THUMBNAIL_CACHE_BYTES:
+                break
             try:
-                data = get_workshop_thumbnail_bytes(workshop_id, workshop_url)
-                if data:
-                    self.loaded.emit(workshop_id, data)
-                else:
-                    self.failed.emit(workshop_id, "Brak adresu miniaturki")
-            except Exception as exc:
-                self.failed.emit(workshop_id, str(exc))
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            total_bytes -= size
 
 
-def get_workshop_thumbnail_bytes(workshop_id: str, workshop_url: str) -> bytes:
-    """
-    Najpierw próbuje oficjalnego endpointu Steam:
-    ISteamRemoteStorage/GetPublishedFileDetails/v1
-
-    Fallback: próbuje wyciągnąć miniaturę z HTML strony Workshop.
-    """
-    image_url = get_preview_url_from_steam_api(workshop_id)
-    if not image_url:
-        image_url = get_workshop_thumbnail_url_from_html(workshop_url)
-
-    if not image_url:
-        return b""
-
-    req = urllib.request.Request(
-        image_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 Arma3PresetMerger/1.1",
-            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-            "Referer": workshop_url,
-        },
-    )
-    with urllib.request.urlopen(req, timeout=15) as response:
-        return response.read(3_000_000)
+def decode_thumbnail(data: bytes) -> QImage:
+    encoded = QByteArray(data)
+    buffer = QBuffer(encoded)
+    buffer.open(QBuffer.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer)
+    size = reader.size()
+    if size.isEmpty() or size.width() * size.height() > 16_000_000:
+        return QImage()
+    if max(size.width(), size.height()) > THUMBNAIL_SIZE:
+        size.scale(QSize(THUMBNAIL_SIZE, THUMBNAIL_SIZE), Qt.AspectRatioMode.KeepAspectRatio)
+        reader.setScaledSize(size.expandedTo(QSize(1, 1)))
+    return reader.read()
 
 
-def get_preview_url_from_steam_api(workshop_id: str) -> str:
-    """
-    Publiczny endpoint Steam Workshop po publishedfileid.
-    Nie wymaga klucza API dla publicznych wpisów Workshop.
-    """
-    endpoint = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
-    body = urllib.parse.urlencode(
-        {
-            "itemcount": "1",
-            "publishedfileids[0]": workshop_id,
-            "format": "json",
-        }
-    ).encode("utf-8")
-
-    req = urllib.request.Request(
-        endpoint,
-        data=body,
-        method="POST",
-        headers={
-            "User-Agent": "Mozilla/5.0 Arma3PresetMerger/1.1",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json,text/plain,*/*",
-        },
-    )
-
-    with urllib.request.urlopen(req, timeout=15) as response:
-        payload = json.loads(response.read().decode("utf-8", errors="replace"))
-
-    details = payload.get("response", {}).get("publishedfiledetails", [])
-    if not details:
+def image_url(value: object, base_url: str = "") -> str:
+    if not isinstance(value, str) or not value.strip():
         return ""
-
-    first = details[0] or {}
-    return (
-        first.get("preview_url")
-        or first.get("file_url")
-        or first.get("hcontent_preview")
-        or ""
-    )
+    parsed = QUrl(base_url).resolved(QUrl(value.strip()))
+    if parsed.isValid() and parsed.scheme() in {"http", "https"} and parsed.host():
+        return parsed.toString()
+    return ""
 
 
-def get_workshop_thumbnail_url_from_html(workshop_url: str) -> str:
-    """
-    Awaryjne pobranie miniaturki ze strony Workshop.
-    Steam potrafi zmieniać HTML, dlatego regexy są celowo bardziej tolerancyjne.
-    """
-    req = urllib.request.Request(
-        workshop_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 Arma3PresetMerger/1.1",
-            "Accept": "text/html,*/*;q=0.8",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=15) as response:
-        page = response.read(2_000_000).decode("utf-8", errors="ignore")
+def preview_urls_from_steam(data: bytes) -> dict[str, str]:
+    try:
+        details = json.loads(data)["response"]["publishedfiledetails"]
+    except (ValueError, KeyError, TypeError):
+        return {}
 
-    patterns = [
+    urls: dict[str, str] = {}
+    if isinstance(details, list):
+        for entry in details:
+            if isinstance(entry, dict) and str(entry.get("result", 1)) == "1":
+                url = image_url(entry.get("preview_url"))
+                if url:
+                    urls[str(entry.get("publishedfileid"))] = url
+    return urls
+
+
+WORKSHOP_PREVIEW_PATTERNS = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
         r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
         r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
         r'<img[^>]+id=["\']previewImage["\'][^>]+src=["\']([^"\']+)["\']',
         r'<img[^>]+src=["\']([^"\']+)["\'][^>]+id=["\']previewImage["\']',
         r'<img[^>]+class=["\'][^"\']*workshopItemPreviewImage[^"\']*["\'][^>]+src=["\']([^"\']+)["\']',
         r'<img[^>]+src=["\']([^"\']+)["\'][^>]+class=["\'][^"\']*workshopItemPreviewImage[^"\']*["\']',
-    ]
+    )
+]
 
-    for pattern in patterns:
-        match = re.search(pattern, page, re.IGNORECASE)
+
+def preview_url_from_html(data: bytes, page_url: str) -> str:
+    page = data.decode("utf-8", errors="replace")
+    for pattern in WORKSHOP_PREVIEW_PATTERNS:
+        match = pattern.search(page)
         if match:
-            return html.unescape(match.group(1))
-
+            url = image_url(html.unescape(match.group(1)), page_url)
+            if url:
+                return url
     return ""
+
+
+class ThumbnailWorkSignals(QObject):
+    finished = Signal(str, QImage, bool)
+
+
+def load_thumbnail_image(
+    cache: ThumbnailCache, signals: ThumbnailWorkSignals, workshop_id: str, data: bytes | None
+) -> None:
+    if data is None:
+        image = cache.read(workshop_id)
+    else:
+        image = decode_thumbnail(data)
+        if not image.isNull():
+            cache.write(workshop_id, image)
+    signals.finished.emit(workshop_id, image, data is not None)
+
+
+class ThumbnailLoader(QObject):
+    loaded = Signal(str, QImage)
+    failed = Signal(str, str)
+
+    def __init__(self, cache: ThumbnailCache, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.cache = cache
+        self.network = QNetworkAccessManager(self)
+        self.work_signals = ThumbnailWorkSignals()
+        self.work_signals.finished.connect(self.image_finished, Qt.ConnectionType.QueuedConnection)
+        self.items: dict[str, None] = {}
+        self.image_work: set[str] = set()
+        self.cache_misses: set[str] = set()
+        self.preview_urls: dict[str, str] = {}
+        self.transfers: dict[str, QNetworkReply] = {}
+        self.details_reply: QNetworkReply | None = None
+        self.details_ids: list[str] = []
+
+    def set_items(self, workshop_ids: Iterable[str]) -> None:
+        self.items = dict.fromkeys(workshop_ids)
+        self.cache_misses.intersection_update(self.items)
+        self.preview_urls = {key: value for key, value in self.preview_urls.items() if key in self.items}
+        for workshop_id in self.transfers.keys() - self.items.keys():
+            self.transfers.pop(workshop_id).abort()
+        if self.details_reply is not None and not any(key in self.items for key in self.details_ids):
+            reply = self.details_reply
+            self.details_reply = None
+            self.details_ids = []
+            reply.abort()
+        self.pump()
+
+    def pump(self) -> None:
+        for workshop_id in self.items:
+            if len(self.image_work) >= THUMBNAIL_CONCURRENCY:
+                break
+            if workshop_id not in self.image_work and workshop_id not in self.cache_misses:
+                self.start_image_work(workshop_id)
+
+        for workshop_id in self.items:
+            if len(self.transfers) + len(self.image_work) >= THUMBNAIL_CONCURRENCY:
+                break
+            if (
+                workshop_id in self.preview_urls
+                and workshop_id not in self.transfers
+                and workshop_id not in self.image_work
+            ):
+                self.request_preview(workshop_id, self.preview_urls[workshop_id])
+
+        if self.details_reply is None:
+            batch = [key for key in self.items if key not in self.preview_urls][:STEAM_BATCH_SIZE]
+            # Utwórz jedną paczkę po sprawdzeniu dysku dla tej grupy.
+            if batch and self.cache_misses.issuperset(batch):
+                self.request_details(batch)
+
+    def start_image_work(self, workshop_id: str, data: bytes | None = None) -> None:
+        self.image_work.add(workshop_id)
+        QThreadPool.globalInstance().start(
+            partial(load_thumbnail_image, self.cache, self.work_signals, workshop_id, data)
+        )
+
+    def image_finished(self, workshop_id: str, image: QImage, from_download: bool) -> None:
+        self.image_work.discard(workshop_id)
+        if workshop_id in self.items:
+            if not image.isNull() or from_download:
+                self.finish_image(workshop_id, image, "Niepoprawny format miniaturki")
+            else:
+                self.cache_misses.add(workshop_id)
+        self.pump()
+
+    def finish_image(self, workshop_id: str, image: QImage, error: str) -> None:
+        self.items.pop(workshop_id, None)
+        self.preview_urls.pop(workshop_id, None)
+        self.cache_misses.discard(workshop_id)
+        if image.isNull():
+            self.failed.emit(workshop_id, error)
+        else:
+            self.loaded.emit(workshop_id, image)
+
+    def request_details(self, workshop_ids: list[str]) -> None:
+        fields = {"itemcount": str(len(workshop_ids)), "format": "json"}
+        fields.update({f"publishedfileids[{i}]": key for i, key in enumerate(workshop_ids)})
+        self.details_ids = workshop_ids
+        self.details_reply = self.request(
+            STEAM_DETAILS_URL,
+            "application/json",
+            2_000_000,
+            self.details_finished,
+            body=urllib.parse.urlencode(fields).encode("ascii"),
+        )
+
+    def details_finished(self, reply: QNetworkReply, data: bytes, _error: str) -> None:
+        if reply is not self.details_reply:
+            return
+        urls = preview_urls_from_steam(data)
+        for workshop_id in self.details_ids:
+            if workshop_id in self.items:
+                self.preview_urls[workshop_id] = urls.get(workshop_id, "")
+        self.details_ids = []
+        self.details_reply = None
+        self.pump()
+
+    def request_preview(self, workshop_id: str, url: str) -> None:
+        page_url = WORKSHOP_PAGE_URL.format(workshop_id=workshop_id)
+        self.transfers[workshop_id] = self.request(
+            url or page_url,
+            "image/*" if url else "text/html",
+            3_000_000 if url else 2_000_000,
+            partial(self.preview_finished, workshop_id, not url),
+            referer=page_url if url else "",
+        )
+
+    def preview_finished(
+        self, workshop_id: str, is_page: bool, reply: QNetworkReply, data: bytes, error: str
+    ) -> None:
+        if self.transfers.get(workshop_id) is not reply:
+            return
+        del self.transfers[workshop_id]
+        if not data:
+            self.finish_image(workshop_id, QImage(), error or "Pusta odpowiedź serwera")
+        elif is_page:
+            url = preview_url_from_html(data, reply.url().toString())
+            if url:
+                self.preview_urls[workshop_id] = url
+            else:
+                self.finish_image(workshop_id, QImage(), "Brak adresu miniaturki")
+        else:
+            self.start_image_work(workshop_id, data)
+        self.pump()
+
+    def request(
+        self,
+        url: str,
+        accept: str,
+        size_limit: int,
+        finished: Callable[[QNetworkReply, bytes, str], None],
+        *,
+        body: bytes | None = None,
+        referer: str = "",
+    ) -> QNetworkReply:
+        request = QNetworkRequest(QUrl(url))
+        request.setRawHeader(b"User-Agent", b"Mozilla/5.0 Arma3PresetMerger/1.1")
+        request.setRawHeader(b"Accept", accept.encode("ascii"))
+        if referer:
+            request.setRawHeader(b"Referer", QUrl(referer).toEncoded())
+        if body is None:
+            reply = self.network.get(request)
+        else:
+            request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/x-www-form-urlencoded")
+            reply = self.network.post(request, QByteArray(body))
+
+        # Zegar obejmuje także odpowiedzi przesyłane bardzo powoli.
+        deadline = QTimer(reply)
+        deadline.setSingleShot(True)
+        reply.setReadBufferSize(size_limit + 1)
+
+        def finish() -> None:
+            deadline.stop()
+            error = reply.errorString() if reply.error() != QNetworkReply.NetworkError.NoError else ""
+            data = bytes(reply.readAll()) if not error else b""
+            if len(data) > size_limit:
+                data, error = b"", "Odpowiedź przekracza dozwolony rozmiar"
+            try:
+                finished(reply, data, error)
+            finally:
+                reply.deleteLater()
+
+        def check_size() -> None:
+            if reply.bytesAvailable() > size_limit:
+                reply.abort()
+
+        reply.readyRead.connect(check_size)
+        reply.finished.connect(finish)
+        deadline.timeout.connect(reply.abort)
+        deadline.start(8_000)
+        return reply
 
 
 class DropArea(QFrame):
@@ -604,12 +816,15 @@ class ModRow(QFrame):
     def __init__(self, mod: ModEntry, ignored: bool = False) -> None:
         super().__init__()
         self.mod = mod
+        self.workshop_id = mod.workshop_id
+        self.search_text = normalize_text(f"{mod.display_name} {self.workshop_id}")
+        self.thumbnail_pending = bool(self.workshop_id and mod.is_steam)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(6, 4, 6, 4)
 
         self.thumb = QLabel()
-        self.thumb.setFixedSize(64, 64)
+        self.thumb.setFixedSize(THUMBNAIL_SIZE, THUMBNAIL_SIZE)
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb.setStyleSheet("background: #2b2b2b; color: #aaa; border: 1px solid #444;")
         self.thumb.setText("MOD")
@@ -654,23 +869,15 @@ class ModRow(QFrame):
 
     def _source_text(self) -> str:
         if self.mod.is_steam:
-            wid = self.mod.workshop_id
-            return f"Steam Workshop ID: {wid}" if wid else "Steam Workshop"
+            return f"Steam Workshop ID: {self.workshop_id}" if self.workshop_id else "Steam Workshop"
         return f"Lokalny mod: {self.mod.local_meta or 'brak linku'}"
 
-    def set_thumbnail(self, image_bytes: bytes) -> None:
-        pixmap = QPixmap()
-        if pixmap.loadFromData(image_bytes):
-            self.thumb.setPixmap(
-                pixmap.scaled(
-                    64,
-                    64,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+    def set_thumbnail(self, image: QImage) -> None:
+        self.thumbnail_pending = False
+        self.thumb.setPixmap(QPixmap.fromImage(image))
 
     def set_thumbnail_failed(self, reason: str) -> None:
+        self.thumbnail_pending = False
         self.thumb.setText("BRAK")
         self.thumb.setToolTip(f"Nie udało się pobrać miniaturki:\n{reason}")
 
@@ -686,9 +893,18 @@ class MainWindow(QMainWindow):
         self.mods: list[ModEntry] = []
         self.ignored_mod_keys: set[str] = set()
         self.duplicates = 0
-        self.thumb_cache: dict[str, bytes] = {}
+        self.mod_rows: list[ModRow] = []
+        self.visible_mod_rows: list[ModRow] = []
         self.mod_rows_by_workshop_id: dict[str, list[ModRow]] = {}
-        self.thumb_loader: Optional[ThumbBatchLoader] = None
+        cache_root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
+        cache_dir = Path(cache_root or Path(tempfile.gettempdir()) / "arma3_preset_merger") / "workshop-thumbnails"
+        self.thumbnail_loader = ThumbnailLoader(ThumbnailCache(cache_dir), self)
+        self.thumbnail_loader.loaded.connect(self.on_thumbnail_loaded)
+        self.thumbnail_loader.failed.connect(self.on_thumbnail_failed)
+        self.thumbnail_timer = QTimer(self)
+        self.thumbnail_timer.setSingleShot(True)
+        self.thumbnail_timer.setInterval(15)
+        self.thumbnail_timer.timeout.connect(self.request_visible_thumbnails)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -740,12 +956,27 @@ class MainWindow(QMainWindow):
         self.mods_header.setStyleSheet("font-size: 16px; font-weight: 700;")
         right_layout.addWidget(self.mods_header)
 
+        self.mod_search = QLineEdit()
+        self.mod_search.setPlaceholderText("Szukaj po nazwie lub Workshop ID")
+        self.mod_search.setAccessibleName("Szukaj modów")
+        self.mod_search.setClearButtonEnabled(True)
+        self.mod_search.textChanged.connect(self.filter_mods)
+        right_layout.addWidget(self.mod_search)
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.mods_container = QWidget()
         self.mods_layout = QVBoxLayout(self.mods_container)
+        self.mods_empty = QLabel("Brak modów do pokazania.")
+        self.mods_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.mods_empty.setStyleSheet("color: #888;")
+        self.mods_layout.addWidget(self.mods_empty)
         self.mods_layout.addStretch(1)
         self.scroll.setWidget(self.mods_container)
+        self.scroll.viewport().installEventFilter(self)
+        scroll_bar = self.scroll.verticalScrollBar()
+        scroll_bar.valueChanged.connect(self.schedule_thumbnails)
+        scroll_bar.rangeChanged.connect(self.schedule_thumbnails)
         right_layout.addWidget(self.scroll, 1)
 
         splitter.addWidget(left)
@@ -756,6 +987,7 @@ class MainWindow(QMainWindow):
         self.btn_remove.clicked.connect(self.remove_selected_files)
         self.btn_clear.clicked.connect(self.clear_all)
         self.btn_generate.clicked.connect(self.generate_preset)
+        self.update_mods_header()
 
     def pick_files(self) -> None:
         selected, _ = QFileDialog.getOpenFileNames(
@@ -814,6 +1046,7 @@ class MainWindow(QMainWindow):
         self.duplicates = 0
         self.refresh_file_list()
         self.refresh_mod_list()
+        self.mod_search.clear()
         self.generated_file.set_generated_path(None)
         self.status.setText("Wyczyszczono listę.")
 
@@ -833,50 +1066,46 @@ class MainWindow(QMainWindow):
             f"unikalne: {len(self.mods)} | duplikaty: {self.duplicates}"
         )
 
-    def clear_mod_widgets(self) -> None:
-        while self.mods_layout.count():
-            item = self.mods_layout.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
-
     def refresh_mod_list(self) -> None:
-        self.clear_mod_widgets()
+        for row in self.mod_rows:
+            row.hide()
+            self.mods_layout.removeWidget(row)
+            row.deleteLater()
+        self.mod_rows.clear()
         self.mod_rows_by_workshop_id.clear()
-        self.update_mods_header()
-
-        if not self.mods:
-            empty = QLabel("Brak modów do pokazania.")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setStyleSheet("color: #888;")
-            self.mods_layout.addWidget(empty)
-            self.mods_layout.addStretch(1)
-            return
-
-        pending: dict[str, str] = {}
-
         for mod in self.mods:
             key = mod.key
             row = ModRow(mod, ignored=key in self.ignored_mod_keys)
             row.ignore_checkbox.toggled.connect(
                 lambda ignored, mod_key=key: self.set_mod_ignored(mod_key, ignored)
             )
-            self.mods_layout.addWidget(row)
+            self.mods_layout.insertWidget(len(self.mod_rows), row)
+            self.mod_rows.append(row)
+            if row.thumbnail_pending:
+                self.mod_rows_by_workshop_id.setdefault(row.workshop_id, []).append(row)
+        self.filter_mods(self.mod_search.text())
 
-            wid = mod.workshop_id
-            if wid and wid in self.thumb_cache:
-                row.set_thumbnail(self.thumb_cache[wid])
-            elif wid and mod.is_steam:
-                self.mod_rows_by_workshop_id.setdefault(wid, []).append(row)
-                pending[wid] = mod.link
-
-        self.mods_layout.addStretch(1)
-        self.start_thumbnail_loader(list(pending.items()))
+    def filter_mods(self, query: str) -> None:
+        tokens = normalize_text(query).split()
+        self.visible_mod_rows = []
+        for row in self.mod_rows:
+            matches = all(token in row.search_text for token in tokens)
+            row.setVisible(matches)
+            if matches:
+                self.visible_mod_rows.append(row)
+        self.mods_empty.setText("Brak wyników wyszukiwania." if self.mods else "Brak modów do pokazania.")
+        self.mods_empty.setVisible(not self.visible_mod_rows)
+        self.scroll.verticalScrollBar().setValue(0)
+        self.update_mods_header()
+        self.schedule_thumbnails()
 
     def update_mods_header(self) -> None:
+        matches = ""
+        if self.mod_search.text().strip():
+            matches = f"    |    Wyniki: {len(self.visible_mod_rows)}"
         self.mods_header.setText(
             f"Mody: {len(self.mods)} unikalne    |    Ignorowane: {len(self.ignored_mod_keys)}"
-            f"    |    Duplikaty usunięte: {self.duplicates}"
+            f"    |    Duplikaty usunięte: {self.duplicates}{matches}"
         )
 
     def set_mod_ignored(self, key: str, ignored: bool) -> None:
@@ -890,24 +1119,35 @@ class MainWindow(QMainWindow):
             self.generated_file.set_generated_path(None)
             self.status.setText("Zmieniono listę modów. Wygeneruj preset ponownie.")
 
-    def start_thumbnail_loader(self, items: list[tuple[str, str]]) -> None:
-        if not items:
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self.schedule_thumbnails()
+        return super().eventFilter(watched, event)
+
+    def schedule_thumbnails(self) -> None:
+        if not self.thumbnail_timer.isActive():
+            self.thumbnail_timer.start()
+
+    def request_visible_thumbnails(self) -> None:
+        if not self.scroll.viewport().isVisible():
+            self.thumbnail_loader.set_items([])
             return
 
-        if self.thumb_loader and self.thumb_loader.isRunning():
-            self.thumb_loader.requestInterruption()
-            self.thumb_loader.quit()
-            self.thumb_loader.wait(1000)
+        top = self.scroll.verticalScrollBar().value()
+        bottom = top + self.scroll.viewport().height()
+        rows = self.visible_mod_rows
+        first = 0
+        while first < len(rows) and rows[first].geometry().bottom() < top:
+            first += 1
+        last = first
+        while last < len(rows) and rows[last].y() < bottom:
+            last += 1
+        nearby_rows = rows[first:last + 2] + rows[max(0, first - 2):first]
+        self.thumbnail_loader.set_items(row.workshop_id for row in nearby_rows if row.thumbnail_pending)
 
-        self.thumb_loader = ThumbBatchLoader(items)
-        self.thumb_loader.loaded.connect(self.on_thumbnail_loaded)
-        self.thumb_loader.failed.connect(self.on_thumbnail_failed)
-        self.thumb_loader.start()
-
-    def on_thumbnail_loaded(self, workshop_id: str, data: bytes) -> None:
-        self.thumb_cache[workshop_id] = data
+    def on_thumbnail_loaded(self, workshop_id: str, image: QImage) -> None:
         for row in self.mod_rows_by_workshop_id.get(workshop_id, []):
-            row.set_thumbnail(data)
+            row.set_thumbnail(image)
 
     def on_thumbnail_failed(self, workshop_id: str, reason: str) -> None:
         for row in self.mod_rows_by_workshop_id.get(workshop_id, []):
@@ -937,10 +1177,8 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:
-        if self.thumb_loader and self.thumb_loader.isRunning():
-            self.thumb_loader.requestInterruption()
-            self.thumb_loader.quit()
-            self.thumb_loader.wait(1000)
+        self.thumbnail_timer.stop()
+        self.thumbnail_loader.set_items([])
         super().closeEvent(event)
 
 
