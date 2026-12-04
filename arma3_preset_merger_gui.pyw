@@ -709,8 +709,10 @@ class DropArea(QFrame):
         layout = QVBoxLayout(self)
         label = QLabel("Przeciągnij tutaj presety HTML z Arma 3 Launchera")
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setWordWrap(True)
         sub = QLabel("Możesz wrzucić więcej niż 2 pliki naraz")
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setWordWrap(True)
         sub.setStyleSheet("color: #999; font-size: 12px; border: none;")
         label.setStyleSheet("border: none;")
 
@@ -758,6 +760,7 @@ class DraggableGeneratedFile(QFrame):
         self.subtitle = QLabel()
         self.subtitle.setStyleSheet("color: #aaa;")
         self.subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.subtitle.setWordWrap(True)
 
         layout.addWidget(self.title)
         layout.addWidget(self.subtitle)
@@ -765,6 +768,7 @@ class DraggableGeneratedFile(QFrame):
 
     def set_generated_path(self, path: Optional[Path]) -> None:
         self.generated_path = path
+        self.setToolTip(str(path) if path is not None else "")
         if path is None:
             self.title.setText("Brak wygenerowanego pliku")
             self.subtitle.setText("Po kliknięciu „Generuj” pojawi się tutaj plik do przeciągnięcia.")
@@ -947,6 +951,7 @@ class MainWindow(QMainWindow):
 
         self.status = QLabel("Dodaj presety HTML, żeby zobaczyć listę modów.")
         self.status.setStyleSheet("color: #aaa;")
+        self.status.setWordWrap(True)
         left_layout.addWidget(self.status)
 
         right = QWidget()
@@ -954,6 +959,7 @@ class MainWindow(QMainWindow):
 
         self.mods_header = QLabel("Mody: 0")
         self.mods_header.setStyleSheet("font-size: 16px; font-weight: 700;")
+        self.mods_header.setWordWrap(True)
         right_layout.addWidget(self.mods_header)
 
         self.mod_search = QLineEdit()
@@ -1172,8 +1178,8 @@ class MainWindow(QMainWindow):
 
         self.generated_file.set_generated_path(output_path)
         self.status.setText(
-            f"Wygenerowano plik tymczasowy: {output_path} | "
-            f"mody: {len(included_mods)} | usunięte duplikaty: {self.duplicates}"
+            f"Wygenerowano plik tymczasowy | mody: {len(included_mods)} | "
+            f"usunięte duplikaty: {self.duplicates}"
         )
 
     def closeEvent(self, event) -> None:
