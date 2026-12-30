@@ -7,7 +7,7 @@ Wymagania:
     pip install PySide6
 
 Uruchomienie:
-    python arma3_preset_merger_gui.py
+    python arma3_preset_merger_gui.pyw
 
 Mechanika:
 - Pliki .html można przeciągnąć na pole drop.
@@ -33,6 +33,11 @@ from pathlib import Path
 from threading import Lock
 from typing import Callable, Iterable, Optional
 
+if sys.platform == "win32":
+    # PySide6 6.12.1 can leave the Shiboken DLL unloaded when importing QtCore.
+    import shiboken6  # noqa: F401
+
+from PySide6 import QtCore
 from PySide6.QtCore import (
     QByteArray,
     QBuffer,
@@ -68,6 +73,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+if sys.platform == "win32":
+    # Some Windows wheels resolve the plugin directory one level above PySide6.
+    QApplication.addLibraryPath(str(Path(QtCore.__file__).parent / "plugins"))
+
+
 WORKSHOP_ID_RE = re.compile(r"(?:id=|/sharedfiles/filedetails/\?id=)(\d+)", re.IGNORECASE)
 STEAM_DETAILS_URL = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
 WORKSHOP_PAGE_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
